@@ -1,3 +1,9 @@
+---
+layout: post
+title: "Linux user management"
+date: 2026-12-11
+---
+
 ## `useradd` VS `adduser`
 The commands `useradd` and `adduser` both create user accounts in Linux, but they differ significantly in functionality, interactivity, and default behavior depending on your distribution. Here’s a breakdown:
 
@@ -11,6 +17,7 @@ The commands `useradd` and `adduser` both create user accounts in Linux, but the
 - **Example**:  
   ```bash
   sudo useradd -m -s /bin/bash -c "John Doe" johndoe
+  sudo useradd -g groupname -G sudo,docker username # `-g` is primary group `-G` is additional group
   ```  
 - **Key Features**:  
   - Does **not create a home directory by default** (use `-m` to force it).  
@@ -27,6 +34,8 @@ The commands `useradd` and `adduser` both create user accounts in Linux, but the
 - **Example**:  
   ```bash
   sudo adduser johndoe  # Follow interactive prompts
+  sudo adduser --ingroup groupname username
+  sudo adduser --gid groupid username
   ```  
 - **Key Features**:  
   - **Automatically creates a home directory** (configurable).  
@@ -126,3 +135,23 @@ Check the manual page for more details:
 ```bash
 man useradd
 ```
+
+## 废话与不知所云
+
+- `useradd, usermod, groupadd, groupmod`
+- `newgrp, getent group`
+- `chown, chgrp, chmod`
+- `addgroup groupname`
+- `setfacl -d -m g:xxx:rwx` change default group
+- `mkdir -m 2775` 2 = setgid
+- SSH 认证只选用户，进程的主组（primary group）固定来自 `/etc/passwd` 里该用户的 gid 字段
+
+文件/目录的 group 不一定是进程主组，有三种来源：
+
+- 进程主组（passwd 决定）——默认情况
+- 父目录的 SGID 位（drwxrws---）——新文件继承目录组
+- 程序主动 chgrp/setgid
+
+- `sudo usermod -g groupname username`
+- `sudo gpasswd -d username groupname` remove from group
+- `grep -i ldap /etc/nsswitch.conf` what's LADP/SSSD
