@@ -111,3 +111,70 @@ grid 中的每个 program 负责一个 $64\times128$ 的 Q 块。它循环读取
 - **dropout：** 可以在 kernel 内用 `tl.rand(seed, offsets)` 生成随机数，不保存 mask；反向传播时使用相同的 seed 重新生成。
 - **反向传播：** 需要保存每行的 $\text{LSE}=m_i+\log l_i$。反向传播时，再按块重新计算 $P=\exp(S-\text{LSE})$。
 - **任意长度 $T$：** 当前代码要求 $T$ 能被块大小整除。处理任意长度时，`tl.load` 和 `tl.store` 需要加上 `mask=` 边界判断。
+
+## 1. 不用 `torch.compile` 时，PyTorch 不会自动融合
+
+PyTorch 默认使用 **eager 模式**：Python 每执行一行代码，就立即启动对应的 GPU kernel，并返回一个完整的 Tensor。
+
+```python
+s = q @ k.transpose(-2, -1)   # kernel 1：结果 s[4,32,4096,4096] 写入显存
+s = s / D ** 0.5              # kernel 2：读取 s，计算后写回显存
+```
+
+执行第一行时，PyTorch 不知道下一行要做什么。下一行也许是除法，也可能是 `print(s)` 或者 `torch.save(s)`。因此，`s` 必须先被完整写入显存，才能作为一个真实存在的 Tensor 供后续代码使用。
+
+eager 模式下也有融合，但前提是**直接调用一个已经写成融合 kernel 的算子**，例如：
+
+- `F.scaled_dot_product_attention`
+- `F.layer_norm`
+- `torch.optim.AdamW(fused=True)`
+- `torch.baddbmm(..., alpha=)`
+
+这些融合都是开发者事先写好的，不是 PyTorch 根据你的代码自动生成的。
+
+`torch.compile` 会先把整段代码捕获成计算图，因此能看到 `matmul → div → masked_fill → softmax` 这条完整链路，然后再决定如何融合。即便如此，普通编译器通常也不会自己推导出 online softmax 这种数学改写。要把这条链融合成 FlashAttention，通常还需要模式匹配把它替换成 SDPA。
+
+## 2. 写法看起来一样，但含义完全不同
+
+| | PyTorch eager：`s = q @ k.T * scale` | Triton：`s = tl.dot(q, tl.trans(k)) * scale` |
+|---|---|---|
+| `q`、`k` 是什么 | 显存中的完整 Tensor | 当前 program 已经 `tl.load` 进来的**小块数据**，例如 $64\times128$ |
+| `s` 是什么 | 完整的 $[4,32,4096,4096]$ Tensor，大小 4 GiB | 当前块的 $64\times64$ 数据，大小 8 KB |
+| `@` 和 `*` 会做什么 | 各自启动一个 kernel | 只在 kernel 内部生成计算指令，不启动新的 kernel |
+| 什么时候访问显存 | 每个算子都要读写一次 | **只有显式调用 `tl.load` 和 `tl.store` 时才访问** |
+
+Triton 中整个 `@triton.jit` 函数会被编译成**一个 kernel**。函数里的 `q`、`k`、`s`、`p` 和 `acc` 相当于这个 kernel 内部的局部变量，就像 C 函数中的局部变量一样，由编译器分配到寄存器或 shared memory 中。
+
+PyTorch 中的每一行代码，则更像是调用一个独立函数，并把结果写回全局显存。
+
+## 3. 更正：`s` 主要在寄存器中，而不是 shared memory
+
+在 Ampere GPU 上，Triton 通常这样处理：
+
+- `tl.dot` 的输入 `q`、`k` 和 `v` 块，会经过 shared memory 中转，再交给 Tensor Core 指令 `mma.sync`；
+- `tl.dot` 的结果 `s`，以及后面的 `p`、`m_i`、`l_i` 和 `acc`，直接存放在**寄存器**中。
+
+如果 `p` 要作为下一次 `tl.dot` 的输入，编译器可能会进行寄存器布局转换，必要时也会经过 shared memory。
+
+前面我说“`s` 只存在于寄存器或 shared memory”，这个说法没有错；更准确地说，`s` 主要位于寄存器中。
+
+## 4. 如何验证
+
+可以检查 Triton 编译后的代码：
+
+```python
+kernel = attn_fwd(T // 64, B * H)   # 参数与前面相同
+ptx = kernel.asm["ptx"]
+print("global loads :", ptx.count("ld.global"))
+print("global stores:", ptx.count("st.global"))
+print("mma          :", ptx.count("mma.sync"))
+print("regs/thread  :", kernel.n_regs, " shared bytes:", kernel.metadata.shared)
+```
+
+预期结果：
+
+- `st.global` 只出现在最后写出 `O` 的位置；
+- `s` 和 `p` 不会产生任何全局显存写入；
+- `mma.sync` 对应两次 `tl.dot` 使用的 Tensor Core 指令。
+
+不同 Triton 版本中，返回对象的属性名可能略有差异。如果 `n_regs` 或 `metadata.shared` 不存在，可以先用 `dir(kernel)` 查看可用属性。
